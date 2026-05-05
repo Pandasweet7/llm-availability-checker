@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import AsyncGenerator
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from pydantic import BaseModel
+from typing import Optional
 
 from checker.config import load_config
 from checker.models import CheckStatus, ModelInfo, TestResult
@@ -26,6 +28,15 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+class ModelSelection(BaseModel):
+    provider: str
+    model: str
+
+
+class TestRequest(BaseModel):
+    models: Optional[list[ModelSelection]] = None
 
 
 @app.middleware("http")
@@ -45,6 +56,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#x2705;</text></svg>">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>LLM Availability Checker</title>
 <style>
@@ -198,6 +210,41 @@ HTML_PAGE = """<!DOCTYPE html>
     color: var(--text-dim);
     font-size: 0.85rem;
   }
+  #selectionArea {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 1rem;
+    margin-bottom: 1.5rem;
+    max-height: 400px;
+    overflow-y: auto;
+  }
+  .sel-provider {
+    margin-bottom: 0.75rem;
+  }
+  .sel-provider-header {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.3rem 0;
+    cursor: pointer;
+    color: var(--cyan);
+    font-weight: 600;
+    font-size: 0.9rem;
+  }
+  .sel-provider-header:hover { color: #06b6d4; }
+  .sel-model {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.2rem 0 0.2rem 1.5rem;
+    font-size: 0.85rem;
+  }
+  .sel-model label { cursor: pointer; }
+  .sel-model input[type="checkbox"] {
+    accent-color: var(--cyan);
+    cursor: pointer;
+  }
 </style>
 </head>
 <body>
@@ -207,12 +254,22 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <div class="controls">
     <button class="primary" id="scanBtn" onclick="startScan()">Scan Providers</button>
-    <button id="testBtn" onclick="startTest()" disabled>Test Availability</button>
+    <button id="testBtn" onclick="startTest()" disabled>Test All</button>
+    <button id="testSelectedBtn" onclick="startTestSelected()" disabled>Test Selected</button>
     <button id="copyAllBtn" onclick="copyAll()" disabled>Copy All Models</button>
     <button id="copyAvailBtn" onclick="copyAvailable()" disabled>Copy Available Only</button>
   </div>
 
   <div class="status-bar" id="statusBar">Ready. Click "Scan Providers" to begin.</div>
+
+  <div id="selectionArea" style="display:none;">
+    <div class="controls" style="margin-bottom:0.5rem;">
+      <button onclick="selectAll()">Select All</button>
+      <button onclick="deselectAll()">Deselect All</button>
+      <span id="selectedCount" style="color:var(--text-dim);font-size:0.85rem;margin-left:0.5rem;">0 selected</span>
+    </div>
+    <div id="modelSelection"></div>
+  </div>
 
   <div class="summary" id="summary" style="display:none;">
     <div class="summary-card"><div class="num cyan" id="totalModels">0</div><div class="label">Total Models</div></div>
@@ -232,11 +289,88 @@ function setStatus(msg) {
   document.getElementById('statusBar').textContent = msg;
 }
 
+function esc(s) {
+  const d = document.createElement('div');
+  d.appendChild(document.createTextNode(s));
+  return d.innerHTML;
+}
+
+function renderSelection(models) {
+  const grouped = {};
+  for (const m of models) {
+    if (!grouped[m.provider]) grouped[m.provider] = [];
+    grouped[m.provider].push(m.model);
+  }
+
+  let html = '';
+  for (const [provider, providerModels] of Object.entries(grouped).sort()) {
+    const pid = 'prov_' + provider.replace(/[^a-zA-Z0-9]/g, '_');
+    html += `<div class="sel-provider">
+      <div class="sel-provider-header" onclick="toggleProvider('${pid}')">
+        <input type="checkbox" id="${pid}" checked onchange="event.stopPropagation();updateProviderModels('${pid}');updateSelectedCount();">
+        <span>${esc(provider)}</span>
+        <span style="color:var(--text-dim);font-weight:400;font-size:0.8rem;">(${providerModels.length})</span>
+      </div>`;
+    for (const model of providerModels) {
+      const mid = pid + '_' + model.replace(/[^a-zA-Z0-9]/g, '_');
+      html += `<div class="sel-model" data-provider="${pid}">
+        <input type="checkbox" id="${mid}" class="model-cb" data-provider="${esc(provider)}" data-model="${esc(model)}" checked onchange="updateSelectedCount();">
+        <label for="${mid}">${esc(model)}</label>
+      </div>`;
+    }
+    html += '</div>';
+  }
+  document.getElementById('modelSelection').innerHTML = html;
+  document.getElementById('selectionArea').style.display = 'block';
+  updateSelectedCount();
+}
+
+function toggleProvider(pid) {
+  const cb = document.getElementById(pid);
+  cb.checked = !cb.checked;
+  updateProviderModels(pid);
+  updateSelectedCount();
+}
+
+function updateProviderModels(pid) {
+  const providerCb = document.getElementById(pid);
+  const models = document.querySelectorAll(`.sel-model[data-provider="${pid}"] input`);
+  models.forEach(m => m.checked = providerCb.checked);
+}
+
+function selectAll() {
+  document.querySelectorAll('.model-cb').forEach(cb => cb.checked = true);
+  document.querySelectorAll('.sel-provider-header input').forEach(cb => cb.checked = true);
+  updateSelectedCount();
+}
+
+function deselectAll() {
+  document.querySelectorAll('.model-cb').forEach(cb => cb.checked = false);
+  document.querySelectorAll('.sel-provider-header input').forEach(cb => cb.checked = false);
+  updateSelectedCount();
+}
+
+function getSelectedModels() {
+  const selected = [];
+  document.querySelectorAll('.model-cb:checked').forEach(cb => {
+    selected.push({ provider: cb.dataset.provider, model: cb.dataset.model });
+  });
+  return selected;
+}
+
+function updateSelectedCount() {
+  const count = document.querySelectorAll('.model-cb:checked').length;
+  document.getElementById('selectedCount').textContent = count + ' selected';
+  document.getElementById('testSelectedBtn').disabled = count === 0;
+}
+
 async function startScan() {
   const btn = document.getElementById('scanBtn');
   btn.disabled = true;
   btn.textContent = 'Scanning...';
   document.getElementById('testBtn').disabled = true;
+  document.getElementById('testSelectedBtn').disabled = true;
+  document.getElementById('selectionArea').style.display = 'none';
   document.getElementById('results').innerHTML = '';
   scannedModels = [];
   allResults = [];
@@ -265,6 +399,7 @@ async function startScan() {
             scannedModels = data.models;
             setStatus(`Scan complete: ${scannedModels.length} models discovered across ${data.provider_count} providers`);
             document.getElementById('testBtn').disabled = false;
+            renderSelection(scannedModels);
           }
         }
       }
@@ -277,54 +412,58 @@ async function startScan() {
   }
 }
 
-async function startTest() {
-  if (scannedModels.length === 0) return;
-  const btn = document.getElementById('testBtn');
-  btn.disabled = true;
-  btn.textContent = 'Testing...';
-  document.getElementById('scanBtn').disabled = true;
+async function runTest(modelsToTest) {
+  const scanBtn = document.getElementById('scanBtn');
+  const testBtn = document.getElementById('testBtn');
+  const testSelBtn = document.getElementById('testSelectedBtn');
+  scanBtn.disabled = true;
+  testBtn.disabled = true;
+  testSelBtn.disabled = true;
   allResults = [];
+  setStatus('Testing models...');
 
   try {
-    const resp = await fetch('/api/test', { method: 'POST' });
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+    const resp = await fetch('/api/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ models: modelsToTest }),
+    });
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const lines = buffer.split('\\n');
-      buffer = lines.pop();
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const data = JSON.parse(line.slice(6));
-          if (data.type === 'result') {
-            allResults.push(data.result);
-            renderResults(allResults);
-          } else if (data.type === 'done') {
-            setStatus(`Test complete: ${data.available} available, ${data.unavailable} unavailable, ${data.errors} errors`);
-            document.getElementById('copyAllBtn').disabled = false;
-            document.getElementById('copyAvailBtn').disabled = false;
-          }
-        }
+    const text = await resp.text();
+    const match = text.match(/data: (.+)/);
+    if (match) {
+      const data = JSON.parse(match[1]);
+      if (data.type === 'complete') {
+        allResults = data.results;
+        renderResults(allResults);
+        setStatus(`Test complete: ${data.available} available, ${data.unavailable} unavailable, ${data.errors} errors`);
+        document.getElementById('copyAllBtn').disabled = false;
+        document.getElementById('copyAvailBtn').disabled = false;
       }
     }
   } catch (e) {
     setStatus('Error: ' + e.message);
   } finally {
-    btn.disabled = false;
-    btn.textContent = 'Test Availability';
-    document.getElementById('scanBtn').disabled = false;
+    scanBtn.disabled = false;
+    testBtn.disabled = false;
+    testSelBtn.disabled = false;
+    updateSelectedCount();
   }
 }
 
-function esc(s) {
-  const d = document.createElement('div');
-  d.appendChild(document.createTextNode(s));
-  return d.innerHTML;
+async function startTest() {
+  if (scannedModels.length === 0) return;
+  document.getElementById('testBtn').textContent = 'Testing...';
+  await runTest(null);
+  document.getElementById('testBtn').textContent = 'Test All';
+}
+
+async function startTestSelected() {
+  const selected = getSelectedModels();
+  if (selected.length === 0) return;
+  document.getElementById('testSelectedBtn').textContent = 'Testing...';
+  await runTest(selected);
+  document.getElementById('testSelectedBtn').textContent = 'Test Selected';
 }
 
 function renderResults(results) {
@@ -386,6 +525,9 @@ function renderResults(results) {
       navigator.clipboard.writeText(btn.dataset.copy);
     });
   });
+
+  // Auto-scroll to results
+  document.getElementById('summary').scrollIntoView({ behavior: 'smooth' });
 }
 
 function appendScanResult(data) {
@@ -442,54 +584,60 @@ async def api_scan():
 
 
 @app.post("/api/test")
-async def api_test():
-    async def event_stream() -> AsyncGenerator[str, None]:
-        providers = load_config()
+async def api_test(request: Request):
+    # Parse body BEFORE starting the stream
+    providers = load_config()
+    body = TestRequest()
+    try:
+        raw = await request.json()
+        body = TestRequest(**raw)
+    except Exception:
+        pass
 
-        # Re-scan to get fresh model list
+    if body.models:
+        models = [
+            ModelInfo(model_id=m.model, provider_name=m.provider)
+            for m in body.models
+        ]
+    else:
         models = await scan_all_providers(providers)
 
-        if not models:
-            yield f"data: {json.dumps({'type': 'done', 'available': 0, 'unavailable': 0, 'errors': 0})}\n\n"
-            return
+    # Run all tests and collect results
+    results = await test_all_models(models, providers)
 
-        def on_test(result: TestResult):
-            pass  # we'll stream from the async generator below
+    # Build response with all results at once
+    result_data = []
+    available = 0
+    unavailable = 0
+    errors = 0
 
-        # We need a streaming approach — use asyncio.Queue
-        queue: asyncio.Queue[TestResult] = asyncio.Queue()
+    for r in results:
+        if r.status == CheckStatus.AVAILABLE:
+            available += 1
+        elif r.status == CheckStatus.UNAVAILABLE:
+            unavailable += 1
+        else:
+            errors += 1
+        result_data.append({
+            'provider': r.provider_name,
+            'model': r.model_id,
+            'status': r.status.value,
+            'latency_ms': r.latency_ms,
+            'error': r.error_message,
+        })
 
-        async def queued_callback(result: TestResult):
-            await queue.put(result)
+    payload = {
+        'type': 'complete',
+        'available': available,
+        'unavailable': unavailable,
+        'errors': errors,
+        'results': result_data,
+    }
 
-        # Run tests in background
-        async def run_tests():
-            await test_all_models(models, providers, callback=queued_callback)
-            await queue.put(None)  # sentinel
-
-        task = asyncio.create_task(run_tests())
-
-        available = 0
-        unavailable = 0
-        errors = 0
-
-        while True:
-            result = await queue.get()
-            if result is None:
-                break
-
-            if result.status == CheckStatus.AVAILABLE:
-                available += 1
-            elif result.status == CheckStatus.UNAVAILABLE:
-                unavailable += 1
-            else:
-                errors += 1
-
-            yield f"data: {json.dumps({'type': 'result', 'result': {'provider': result.provider_name, 'model': result.model_id, 'status': result.status.value, 'latency_ms': result.latency_ms, 'error': result.error_message}})}\n\n"
-
-        yield f"data: {json.dumps({'type': 'done', 'available': available, 'unavailable': unavailable, 'errors': errors})}\n\n"
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        iter([f"data: {json.dumps(payload)}\n\n"]),
+        media_type="text/event-stream",
+    )
 
 
 if __name__ == "__main__":

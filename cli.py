@@ -53,6 +53,11 @@ def parse_args() -> argparse.Namespace:
         default=10,
         help="Max concurrent requests for testing (default: 10)",
     )
+    parser.add_argument(
+        "--select",
+        action="store_true",
+        help="Interactively select which models to test after scanning",
+    )
     return parser.parse_args()
 
 
@@ -84,6 +89,70 @@ async def run_scan(providers) -> list[ModelInfo]:
     console.print()
 
     return results
+
+
+def select_models_interactive(models: list[ModelInfo]) -> list[ModelInfo]:
+    """Let user interactively select which models to test."""
+    # Group by provider
+    grouped: dict[str, list[ModelInfo]] = {}
+    for m in models:
+        grouped.setdefault(m.provider_name, []).append(m)
+
+    # Build numbered list
+    entries: list[tuple[int, str, ModelInfo]] = []
+    idx = 1
+    for provider in sorted(grouped.keys()):
+        for m in sorted(grouped[provider], key=lambda x: x.model_id):
+            entries.append((idx, provider, m))
+            idx += 1
+
+    # Show the list
+    table = Table(show_header=True, header_style="bold white", show_lines=False)
+    table.add_column("#", style="dim", justify="right", max_width=5)
+    table.add_column("Provider", style="cyan", min_width=12)
+    table.add_column("Model", style="white", min_width=30)
+
+    for num, provider, m in entries:
+        table.add_row(str(num), provider, m.model_id)
+
+    console.print(table)
+    console.print()
+    console.print("[dim]Enter model numbers to test, separated by commas.[/dim]")
+    console.print("[dim]Examples:  1,3,5  or  1-10  or  all[/dim]")
+    console.print()
+
+    selection = console.input("[bold cyan]Select models: [/bold cyan]").strip().lower()
+
+    if selection == "all":
+        return models
+
+    selected_indices: set[int] = set()
+    for part in selection.split(","):
+        part = part.strip()
+        if "-" in part:
+            try:
+                start, end = part.split("-", 1)
+                for i in range(int(start), int(end) + 1):
+                    selected_indices.add(i)
+            except ValueError:
+                continue
+        else:
+            try:
+                selected_indices.add(int(part))
+            except ValueError:
+                continue
+
+    selected = []
+    for num, provider, m in entries:
+        if num in selected_indices:
+            selected.append(m)
+
+    if not selected:
+        console.print("[yellow]No valid models selected. Testing all.[/yellow]")
+        return models
+
+    console.print(f"\n[green]Selected {len(selected)} models to test.[/green]\n")
+    return selected
 
 
 async def run_test(
@@ -247,6 +316,10 @@ async def main():
         else:
             console.print("[dim]Skipping availability test (--skip-test)[/dim]")
         return
+
+    # Interactive model selection
+    if args.select:
+        models = select_models_interactive(models)
 
     # Phase 2: Test
     results = await run_test(models, providers, concurrency=args.concurrency)
